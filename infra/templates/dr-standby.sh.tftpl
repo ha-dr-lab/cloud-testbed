@@ -1,0 +1,79 @@
+#!/bin/bash
+# Ciepła rezerwa w regionie B (etap 3, E13): PostgreSQL w trybie standby zasilany WYŁĄCZNIE z archiwum WAL
+# w buckecie (restore_command), bez połączenia z regionem A.
+# Użycie: dr-standby <identyfikator systemu bazy produkcji> [kopia bazowa, domyślnie LATEST]
+# Każde wywołanie zaczyna od zera (np. po promocji w poprzednim przebiegu): kopia bazowa z bucketu, start jako
+# hot standby (przyjmuje odczyty), potem PostgreSQL sam pobiera kolejne segmenty, gdy pojawią się w archiwum
+# (gdy segmentu jeszcze nie ma - ponowna próba co wal_retrieve_retry_interval, domyślnie 5 s).
+# Na wyjściu tylko JSON z czasami faz; logi: /var/log/dr/postgres.log i /var/log/dr/walg.log.
+set -euo pipefail
+cd /
+SYSID="$1"
+BACKUP="$${2:-LATEST}"
+PGDATA=/var/lib/postgresql/16/dr
+LOGDIR=/var/log/dr
+LOG=$LOGDIR/postgres.log
+WLOG=$LOGDIR/walg.log
+BIN=/usr/lib/postgresql/16/bin
+PREFIX="s3://${s3_bucket}/inz-pg/$SYSID"
+# restore_command wykonuje PostgreSQL przez powłokę, więc prefiks podajemy w samym poleceniu.
+WALG="WALG_S3_PREFIX=$PREFIX /opt/wal-g/wal-g --config /etc/wal-g/walg.json"
+as_pg() { runuser -u postgres -- "$@"; }
+now() { date +%s.%N; }
+trap 'echo "dr-standby: błąd w linii $LINENO" >&2; tail -n 15 "$LOG" "$WLOG" >&2' ERR
+
+t0=$(now)
+# 1. Sprzątanie po poprzednim przebiegu (rezerwa mogła zostać wypromowana).
+if as_pg "$BIN/pg_ctl" -D "$PGDATA" status >/dev/null 2>&1; then
+  as_pg "$BIN/pg_ctl" -D "$PGDATA" stop -m immediate >/dev/null
+fi
+rm -rf "$PGDATA"
+install -d -o postgres -g postgres -m 0700 "$PGDATA"
+install -d -o postgres -g postgres -m 0755 "$LOGDIR"
+install -d -o postgres -g postgres -m 2775 /var/run/postgresql
+install -o postgres -g postgres -m 0640 /dev/null "$LOG"
+install -o postgres -g postgres -m 0640 /dev/null "$WLOG"
+
+# 2. Kopia bazowa z bucketu.
+t1=$(now)
+as_pg env WALG_S3_PREFIX="$PREFIX" /opt/wal-g/wal-g --config /etc/wal-g/walg.json \
+  backup-fetch "$PGDATA" "$BACKUP" 2>>"$WLOG"
+t2=$(now)
+
+# 3. Własna konfiguracja zamiast postgresql.conf z kopii (Patroni z lidera regionu A):
+#    archive_mode = off - rezerwa ma ten sam identyfikator systemu co produkcja; po promocji archiwizując
+#    pisałaby do JEJ katalogu w buckecie (kolizja osi czasu, gdy region A wróci). W prawdziwym przełączeniu
+#    po promocji włącza się archiwizację do NOWEGO katalogu - tu poza zakresem pomiaru.
+#    hot_standby = on - rezerwa przyjmuje odczyty, więc widać, jak bardzo jest w tyle (opóźnienie rezerwy).
+#    max_connections jak na produkcji: hot standby wymaga wartości >= tej z primary.
+{
+  echo "listen_addresses = '*'"
+  echo "port = 5432"
+  echo "unix_socket_directories = '/var/run/postgresql'"
+  echo "max_connections = 200"
+  echo "hot_standby = on"
+  echo "archive_mode = off"
+  echo "restore_command = '$WALG wal-fetch %f %p 2>>$WLOG'"
+  echo "recovery_target_timeline = 'latest'"
+} >"$PGDATA/postgresql.conf"
+rm -f "$PGDATA/recovery.signal"
+touch "$PGDATA/standby.signal"
+chown postgres:postgres "$PGDATA/postgresql.conf" "$PGDATA/standby.signal"
+
+# 4. Start: przy hot_standby = on pg_ctl -w wraca, gdy baza osiągnie spójność i przyjmuje odczyty.
+t3=$(now)
+as_pg "$BIN/pg_ctl" -D "$PGDATA" -l "$LOG" -w -t 3600 start >/dev/null
+t4=$(now)
+
+state=$(as_pg psql -h /var/run/postgresql -XAtc "select pg_is_in_recovery(), pg_last_wal_replay_lsn(),
+  coalesce(extract(epoch from pg_last_xact_replay_timestamp()), 0)")
+python3 - "$SYSID" "$BACKUP" "$t0" "$t1" "$t2" "$t3" "$t4" "$state" <<'PY'
+import json, sys
+sysid, backup, t0, t1, t2, t3, t4, state = sys.argv[1:]
+t0, t1, t2, t3, t4 = map(float, (t0, t1, t2, t3, t4))
+in_rec, lsn, replay_ts = state.split("|")
+print(json.dumps({
+    "sysid": sysid, "backup": backup, "t_start": t0, "t_ready": t4,
+    "fetch_s": round(t2 - t1, 3), "start_s": round(t4 - t3, 3), "total_s": round(t4 - t0, 3),
+    "in_recovery": in_rec, "replay_lsn": lsn, "replay_ts": float(replay_ts) or None}))
+PY

@@ -1,0 +1,40 @@
+# Terraform: stan i plik zmiennych zawierają hasła i tokeny, więc nie trafiają do repozytorium.
+# Plik infra/.terraform.lock.hcl jest w repozytorium celowo: ustala wersje wtyczek.
+infra/.terraform/
+infra/*.tfstate
+infra/*.tfstate.*
+infra/terraform.tfvars
+infra/crash.log
+
+# Wyniki pomiarów pobierane z serwera pomiarowego (scripts/pull-results.sh).
+results/
+results_*/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Inne pliki zmiennych i plany Terraforma (zawierają dane dostępowe).
+*.tfvars
+*.tfvars.json
+!infra/terraform.tfvars.example
+*.tfplan
+
+# Pliki z danymi dostępowymi, które narzędzia tworzą na serwerach.
+*.env
+user_data.yaml
+
+# Klucze.
+id_*
+*.pem
+*.key
+
+# Kopie, archiwa i pliki systemu.
+*.bak
+*.zip
+desktop.ini
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

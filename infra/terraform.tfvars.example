@@ -1,0 +1,40 @@
+# Skopiuj do terraform.tfvars (ten plik NIE trafia do gita - jest w .gitignore).
+hcloud_token        = "WKLEJ_TUTAJ_TOKEN_Z_PROJEKTU_INZYNIERKA"
+ssh_public_key_path = "~/.ssh/id_ed25519.pub"
+
+# Bezpieczniej: tylko własny adres IP (np. z polecenia: curl -4 ifconfig.me)
+# admin_cidrs = ["1.2.3.4/32"]
+
+# Etap 1: false. Etap 2 (baza z automatycznym failoverem): true.
+enable_db = false
+
+# Gdyby typ/lokalizacja były niedostępne: hcloud server-type list / hcloud location list
+# server_type     = "cx23"
+# site_a_location = "nbg1"
+# ops_location    = "fsn1"
+
+# Parametry health checka LB - wartości bazowe (E4 zmienia je na czas serii przez API; zmiana tutaj nie odtwarza maszyn)
+# lb_health_interval = 5
+# lb_health_timeout  = 3
+# lb_health_retries  = 2
+
+# Etap 3: kopie WAL-G w Hetzner Object Storage (wymaga enable_db = true).
+# Bucket i klucz tworzysz ręcznie w konsoli: Object Storage -> Create Bucket (fsn1, Private)
+# oraz Security -> S3 Credentials -> Generate credentials (Secret key widać TYLKO RAZ).
+# enable_backup = true
+# s3_bucket     = "inz-kopie-xxxxxx"
+# s3_location   = "fsn1"
+# s3_access_key = "WKLEJ_ACCESS_KEY"
+# s3_secret_key = "WKLEJ_SECRET_KEY"
+# walg_archive_timeout = 60
+# E12: osobny serwer do odtwarzania bazy do punktu w czasie (PITR); dodanie nie odtwarza węzłów.
+# enable_pitr = true
+# E13: rezerwa dr1 w regionie B (hel1), zasilana z archiwum WAL; dodanie nie odtwarza węzłów.
+# enable_dr   = true
+# dr_location = "hel1"
+# Wariant A E13 (DNS, tools/dnsexp.py; wymaga enable_dr): port 80 na dr1 i konfiguracja narzędzia na OPS.
+# Token: Cloudflare -> My Profile -> API Tokens -> szablon "Edit zone DNS" + uprawnienie Zone / Zone / Read,
+# strefa tylko example.com, z datą wygaśnięcia. Zmiana enable_dns odtwarza dr1.
+# enable_dns           = true
+# dns_zone             = "example.com"
+# cloudflare_api_token = "WKLEJ_TOKEN_CLOUDFLARE"

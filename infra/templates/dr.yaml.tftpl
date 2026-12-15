@@ -1,0 +1,100 @@
+#cloud-config
+# Serwer ${node_name} w regionie B (etap 3: rezerwa dr1 z E13 albo serwer tworzony od zera w E14) - plik
+# generowany przez Terraform, nie edytuj ręcznie na serwerze. PostgreSQL w trybie standby zasilany WYŁĄCZNIE
+# z archiwum WAL w buckecie (polecenie dr-standby) + ta sama aplikacja co w regionie A, połączona z lokalną bazą.
+# Log: /var/log/cloud-init-output.log
+package_update: true
+packages:
+  - python3-venv
+  - postgresql-16
+
+write_files:
+  # Pakiet postgresql-16 ma NIE tworzyć domyślnego klastra 16/main (jak na serwerze pitr).
+  - path: /etc/postgresql-common/createcluster.conf
+    content: |
+      create_main_cluster = false
+  # Jak na węzłach (node.yaml.tftpl): sieć prywatna przez DHCP także przy późnym dołączeniu karty.
+  - path: /etc/netplan/60-private-net.yaml
+    permissions: "0600"
+    content: |
+      network:
+        version: 2
+        ethernets:
+          private:
+            match:
+              name: "en*"
+            dhcp4: true
+            optional: true
+  - path: /opt/app/main.py
+    encoding: gz+b64
+    content: ${app_main}
+  - path: /opt/app/requirements.txt
+    encoding: gz+b64
+    content: ${app_req}
+  - path: /etc/app.env
+    permissions: "0600"
+    content: |
+      NODE_NAME=${node_name}
+      SITE=b
+      DB_DSN="${db_dsn}"
+  - path: /etc/systemd/system/app.service
+    content: |
+      [Unit]
+      Description=Aplikacja testowa HA (FastAPI/uvicorn) - region B
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      EnvironmentFile=/etc/app.env
+      WorkingDirectory=/opt/app
+      ExecStart=/opt/app/venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
+      Restart=on-failure
+      RestartSec=1
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /root/dr/walg.json
+    permissions: "0600"
+    encoding: gz+b64
+    content: ${walg_json}
+  - path: /root/dr/setup-dr.sh
+    permissions: "0700"
+    encoding: gz+b64
+    content: ${setup_dr}
+  - path: /usr/local/bin/dr-standby
+    permissions: "0755"
+    encoding: gz+b64
+    content: ${dr_standby}
+  - path: /usr/local/bin/dr-promote
+    permissions: "0755"
+    encoding: gz+b64
+    content: ${dr_promote}
+%{~ if public_http }
+  # Wariant A E13 (DNS, enable_dns): wejście regionu B na porcie 80, jak LB regionu A - Cloudflare łączy się ze
+  # źródłem tylko na wybranych portach (8000 do nich nie należy). Przekierowanie w jądrze (iptables), bez nowych
+  # pakietów: ten szablon ma też serwer E14 i jego cloud-init nie może się przez to wydłużyć.
+  - path: /etc/systemd/system/http80.service
+    content: |
+      [Unit]
+      Description=Port 80 -> aplikacja :8000 (wejście regionu B dla DNS)
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/sbin/iptables -t nat -A PREROUTING -p tcp --dport 80 -j REDIRECT --to-ports 8000
+      ExecStop=/usr/sbin/iptables -t nat -D PREROUTING -p tcp --dport 80 -j REDIRECT --to-ports 8000
+
+      [Install]
+      WantedBy=multi-user.target
+%{~ endif }
+
+runcmd:
+  - netplan apply
+  - python3 -m venv /opt/app/venv
+  - /opt/app/venv/bin/pip install --quiet --disable-pip-version-check -r /opt/app/requirements.txt
+  - /root/dr/setup-dr.sh
+  - systemctl daemon-reload
+  - systemctl enable --now app
+%{~ if public_http }
+  - systemctl enable --now http80
+%{~ endif }

@@ -1,0 +1,105 @@
+#!/bin/bash
+# Odtworzenie bazy do punktu w czasie (PITR) z kopii i archiwum WAL-G na OSOBNYM serwerze (etap 3, E12).
+# Użycie: pitr-restore <identyfikator systemu bazy źródłowej> <cel> [kopia bazowa]
+#   identyfikator - katalog klastra w buckecie (na węźle produkcji: `wal-g prefix`),
+#   cel   - recovery_target_time z zegara bazy produkcyjnej, np. '2026-10-23 20:41:06.123+00',
+#           albo latest = do końca archiwum,
+#   kopia - nazwa kopii bazowej (domyślnie LATEST). Kopia musi być SPRZED celu: przy celu w przeszłości
+#           podaj nazwę wprost (runner `lab pitr` robi to sam).
+# Każde wywołanie zaczyna od zera (usuwa poprzednią odtworzoną bazę). Na wyjściu tylko JSON z czasami
+# faz; logi: /var/log/pitr/postgres.log (PostgreSQL) i /var/log/pitr/walg.log (WAL-G).
+set -euo pipefail
+cd /
+SYSID="$1"
+TARGET="$2"
+BACKUP="$${3:-LATEST}"
+PGDATA=/var/lib/postgresql/16/pitr
+# Logi NIE w /var/log/postgresql: ten katalog ma bit sticky (drwxrwxr-t), a przy fs.protected_regular = 2
+# (domyślnie w Ubuntu) nawet root nie otworzy do dopisania (O_CREAT) cudzego pliku w takim katalogu -
+# objaw: "Permission denied" przy `2>>` do pliku należącego do postgres.
+LOGDIR=/var/log/pitr
+LOG=$LOGDIR/postgres.log
+WLOG=$LOGDIR/walg.log
+BIN=/usr/lib/postgresql/16/bin
+PREFIX="s3://${s3_bucket}/inz-pg/$SYSID"
+# restore_command wykonuje PostgreSQL przez powłokę, więc prefiks podajemy w samym poleceniu.
+WALG="WALG_S3_PREFIX=$PREFIX /opt/wal-g/wal-g --config /etc/wal-g/walg.json"
+as_pg() { runuser -u postgres -- "$@"; }
+now() { date +%s.%N; }
+trap 'echo "pitr-restore: błąd w linii $LINENO" >&2; tail -n 15 "$LOG" "$WLOG" >&2' ERR
+
+t0=$(now)
+# 1. Sprzątanie po poprzednim odtworzeniu (serwer obsługuje kolejne powtórzenia E12).
+if as_pg "$BIN/pg_ctl" -D "$PGDATA" status >/dev/null 2>&1; then
+  as_pg "$BIN/pg_ctl" -D "$PGDATA" stop -m immediate >/dev/null
+fi
+rm -rf "$PGDATA"
+install -d -o postgres -g postgres -m 0700 "$PGDATA"
+install -d -o postgres -g postgres -m 0755 "$LOGDIR"
+install -d -o postgres -g postgres -m 2775 /var/run/postgresql
+install -o postgres -g postgres -m 0640 /dev/null "$LOG"
+install -o postgres -g postgres -m 0640 /dev/null "$WLOG"
+
+# 2. Kopia bazowa z bucketu.
+t1=$(now)
+as_pg env WALG_S3_PREFIX="$PREFIX" /opt/wal-g/wal-g --config /etc/wal-g/walg.json \
+  backup-fetch "$PGDATA" "$BACKUP" 2>>"$WLOG"
+t2=$(now)
+
+# 3. Własna konfiguracja zamiast postgresql.conf z kopii (ten od Patroni z lidera). Najważniejsze:
+#    archive_mode = off - odtworzona baza ma ten sam identyfikator systemu co produkcja, więc archiwizując
+#    pisałaby do JEJ katalogu w buckecie (pliki nowej osi czasu kolidowałyby z przyszłymi przełączeniami).
+#    hot_standby = off - w trakcie odtwarzania baza odrzuca połączenia, więc przyjęcie połączenia = koniec
+#    odtwarzania i promocja (krok 4).
+{
+  echo "listen_addresses = '*'"
+  echo "port = 5432"
+  echo "unix_socket_directories = '/var/run/postgresql'"
+  echo "max_connections = 200"
+  echo "hot_standby = off"
+  echo "archive_mode = off"
+  echo "restore_command = '$WALG wal-fetch %f %p 2>>$WLOG'"
+  echo "recovery_target_action = 'promote'"
+  if [ "$TARGET" != latest ]; then echo "recovery_target_time = '$TARGET'"; fi
+} >"$PGDATA/postgresql.conf"
+rm -f "$PGDATA/standby.signal"
+touch "$PGDATA/recovery.signal"
+chown postgres:postgres "$PGDATA/postgresql.conf" "$PGDATA/recovery.signal"
+
+# 4. Start: odtwarzanie WAL z archiwum do celu, potem promocja (nowa oś czasu tylko lokalnie).
+#    pg_ctl -w przy hot_standby = off wraca już przy STARCIE odtwarzania (postmaster.c, PG 16: "If we
+#    aren't planning to enter hot standby mode later, treat RECOVERY_STARTED as meaning we're out of
+#    startup") - psql dostaje wtedy "not accepting connections". Koniec odtwarzania wykrywamy sami.
+t3=$(now)
+as_pg "$BIN/pg_ctl" -D "$PGDATA" -l "$LOG" -w -t 3600 start >/dev/null
+deadline=$(( $(date +%s) + 3600 ))
+until as_pg "$BIN/pg_isready" -q -h /var/run/postgresql; do
+  if ! as_pg "$BIN/pg_ctl" -D "$PGDATA" status >/dev/null; then
+    echo "pitr-restore: PostgreSQL zakończył pracę w trakcie odtwarzania" >&2
+    tail -n 20 "$LOG" >&2
+    exit 1
+  fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    echo "pitr-restore: odtwarzanie trwa ponad godzinę - przerywam" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+t4=$(now)
+
+in_recovery=$(as_pg psql -h /var/run/postgresql -XAtc "select pg_is_in_recovery()")
+wal_files=$(grep -c 'restored log file' "$LOG" || true)
+stop_line=$(grep -m1 -o 'recovery stopping .*' "$LOG" || true)
+last_tx=$(grep -m1 -o 'last completed transaction was at log time .*' "$LOG" || true)
+python3 - "$SYSID" "$BACKUP" "$TARGET" "$t0" "$t1" "$t2" "$t3" "$t4" "$in_recovery" "$wal_files" \
+  "$stop_line" "$last_tx" <<'PY'
+import json, sys
+sysid, backup, target, t0, t1, t2, t3, t4, in_rec, wal_files, stop, last = sys.argv[1:]
+t0, t1, t2, t3, t4 = map(float, (t0, t1, t2, t3, t4))
+print(json.dumps({
+    "sysid": sysid, "backup": backup, "target": target,
+    "t_start": t0, "t_fetch_start": t1, "t_fetch_end": t2, "t_pg_start": t3, "t_ready": t4,
+    "fetch_s": round(t2 - t1, 3), "recovery_s": round(t4 - t3, 3), "total_s": round(t4 - t0, 3),
+    "in_recovery": in_rec, "wal_files_restored": int(wal_files or 0),
+    "recovery_stop": stop, "last_transaction": last}))
+PY

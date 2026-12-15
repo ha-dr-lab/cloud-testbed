@@ -1,0 +1,21 @@
+#!/bin/bash
+# Wykonywany przez Patroni JEDEN raz - po utworzeniu nowego klastra (initdb) na pierwszym liderze.
+# $1 = connection string superużytkownika (przekazuje go Patroni; hasło jest w pliku PGPASSFILE).
+set -euo pipefail
+psql "$1" -v ON_ERROR_STOP=1 <<'SQL'
+CREATE ROLE app LOGIN PASSWORD '${app_password}';
+CREATE DATABASE app OWNER app;
+\c app
+-- Tabela pomiarowa: każdy zapis z probera ma numer kolejny (run_id, seq).
+-- Po awarii porównujemy zapisy potwierdzone klientowi z tym, co faktycznie przetrwało (RPO).
+CREATE TABLE probe_writes (
+    run_id    text             NOT NULL,
+    seq       bigint           NOT NULL,
+    client_ts double precision NOT NULL,
+    server_ts timestamptz      NOT NULL DEFAULT clock_timestamp(),
+    app_node  text             NOT NULL,
+    db_node   text,
+    PRIMARY KEY (run_id, seq)
+);
+ALTER TABLE probe_writes OWNER TO app;
+SQL

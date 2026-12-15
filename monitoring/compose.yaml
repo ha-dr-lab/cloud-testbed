@@ -1,0 +1,34 @@
+# Monitoring na węźle OPS. Porty NIE są wystawione do internetu (zapora Hetznera
+# przepuszcza tylko SSH) - Grafanę oglądasz przez tunel: scripts/tunnel.sh
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.3
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom-data:/prometheus
+
+  blackbox:
+    image: prom/blackbox-exporter:v0.25.0
+    network_mode: host
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-oss:11.4.0
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD}
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - ./grafana-datasource.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
+      - grafana-data:/var/lib/grafana
+
+volumes:
+  prom-data:
+  grafana-data:

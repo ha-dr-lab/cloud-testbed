@@ -1,0 +1,20 @@
+#!/bin/bash
+# Rezerwa dr1: PostgreSQL 16 bez domyślnego klastra + WAL-G ${walg_version}. Uruchamiany raz przez cloud-init.
+# Jak setup-pitr.sh.tftpl (osobny skrypt z set -e - w runcmd błąd jednej komendy nie zatrzymałby kolejnych).
+set -euxo pipefail
+
+# Domyślny klaster 16/main nie powstaje (createcluster.conf w dr.yaml.tftpl); bazę tworzy dr-standby.
+if [ -n "$(pg_lsclusters -h)" ]; then
+  pg_dropcluster --stop 16 main
+fi
+# Logi poza /var/log/postgresql (bit sticky + fs.protected_regular - patrz pitr-restore.sh.tftpl).
+install -d -o postgres -g postgres -m 0755 /var/log/dr
+
+# WAL-G jak na węzłach: wersja przypięta, plik sprawdzany sumą SHA-256.
+install -d -m 0755 /opt/wal-g
+curl -fsSL --retry 5 --retry-all-errors -o /opt/wal-g/wal-g.download "${walg_url}"
+echo "${walg_sha256}  /opt/wal-g/wal-g.download" | sha256sum -c -
+install -m 0755 /opt/wal-g/wal-g.download /opt/wal-g/wal-g
+rm -f /opt/wal-g/wal-g.download
+install -d -o postgres -g postgres -m 0750 /etc/wal-g
+install -o postgres -g postgres -m 0600 /root/dr/walg.json /etc/wal-g/walg.json

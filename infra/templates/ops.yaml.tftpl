@@ -1,0 +1,73 @@
+#cloud-config
+# Węzeł OPS - stanowisko pomiarowe: Prometheus + Grafana (Docker), prober i runner eksperymentów.
+# Plik generowany przez Terraform. Log z wykonania: /var/log/cloud-init-output.log
+# Narzędzia (prober.py, experiment.py, promexport.py) wgrywa scripts/push-tools.sh PO apply: wpisane tutaj
+# przekroczyłyby limit user_data Hetznera 32 KiB (sam runner po kompresji jest większy niż cały limit).
+package_update: true
+packages:
+  - docker.io
+  - docker-compose-v2
+  - python3-venv
+  - prometheus-node-exporter
+  - postgresql-client
+  - jq
+  - tmux
+  - htop
+
+write_files:
+  # Sieć prywatna: patrz komentarz w node.yaml.tftpl.
+  - path: /etc/netplan/60-private-net.yaml
+    permissions: "0600"
+    content: |
+      network:
+        version: 2
+        ethernets:
+          private:
+            match:
+              name: "en*"
+            dhcp4: true
+            optional: true
+  - path: /etc/lab.env
+    permissions: "0600"
+    content: |
+      HCLOUD_TOKEN=${hcloud_token}
+      LAB_NODES=${lab_nodes}
+      LAB_LB_NAME=${lb_name}
+      LAB_LB_URL=http://${lb_ip}
+      LAB_DB_DSN="${ops_db_dsn}"
+      LAB_RESULTS_DIR=/root/results
+      LAB_PROBER=/opt/lab/prober.py
+  - path: /root/.ssh/id_ed25519
+    permissions: "0600"
+    encoding: b64
+    content: ${lab_private_key_b64}
+  - path: /root/.ssh/config
+    permissions: "0600"
+    content: |
+      # Laboratorium: węzły są często odtwarzane, więc nie pilnujemy kluczy hostów.
+      Host *
+        StrictHostKeyChecking no
+        UserKnownHostsFile /dev/null
+        LogLevel ERROR
+        ServerAliveInterval 5
+  - path: /opt/monitoring/compose.yaml
+    encoding: gz+b64
+    content: ${compose_yaml}
+  - path: /opt/monitoring/prometheus.yml
+    encoding: gz+b64
+    content: ${prometheus_yml}
+  - path: /opt/monitoring/grafana-datasource.yaml
+    encoding: gz+b64
+    content: ${grafana_ds}
+  - path: /opt/monitoring/.env
+    permissions: "0600"
+    content: |
+      GRAFANA_PASSWORD=${grafana_password}
+
+runcmd:
+  - netplan apply
+  - python3 -m venv /opt/lab/venv
+  - /opt/lab/venv/bin/pip install --quiet --disable-pip-version-check httpx==0.28.1 "psycopg[binary]==3.2.3"
+  - mkdir -p /root/results
+  - systemctl enable --now docker
+  - cd /opt/monitoring && docker compose up -d

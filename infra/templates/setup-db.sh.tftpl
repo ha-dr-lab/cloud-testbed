@@ -1,0 +1,118 @@
+#!/bin/bash
+# Etap 2 - warstwa danych na węźle ${node_name}:
+#   etcd     - rozproszony magazyn konfiguracji (DCS) z kworum 2 z 3: tu jest "blokada lidera",
+#   Patroni  - zarządza PostgreSQL-em: wybór lidera, replikacja, automatyczny failover,
+#   HAProxy  - lokalny adres bazy dla aplikacji (127.0.0.1:5000), zawsze wskazuje lidera.
+%{ if enable_backup ~}
+#   WAL-G    - (etap 3) archiwizacja WAL i kopie bazowe w Object Storage.
+%{ endif ~}
+# Uruchamiany raz przez cloud-init. Log: /var/log/cloud-init-output.log
+set -euxo pipefail
+
+# --- PostgreSQL: pakiet tworzy domyślny klaster 16/main - usuwamy go, bazą zarządza Patroni ---
+systemctl stop postgresql || true
+pg_dropcluster --stop 16 main || true
+systemctl disable postgresql || true
+install -d -o postgres -g postgres -m 0700 /var/lib/postgresql/16/patroni
+
+# --- etcd: pakiet startuje jednowęzłową instancję - czyścimy ją i konfigurujemy klaster 3-węzłowy ---
+systemctl stop etcd || true
+rm -rf /var/lib/etcd/default
+install -m 0644 /root/ha/etcd.env /etc/default/etcd
+mkdir -p /etc/systemd/system/etcd.service.d
+cat > /etc/systemd/system/etcd.service.d/override.conf <<'EOF'
+[Service]
+# Członkowie startują równolegle i czekają na siebie nawzajem (kworum) - dajemy im czas.
+Restart=always
+RestartSec=3
+TimeoutStartSec=300
+EOF
+
+# --- Patroni ---
+install -d -o postgres -g postgres -m 0750 /etc/patroni
+install -o postgres -g postgres -m 0600 /root/ha/patroni.yml /etc/patroni/config.yml
+install -o postgres -g postgres -m 0700 /root/ha/post_bootstrap.sh /etc/patroni/post_bootstrap.sh
+cat > /etc/systemd/system/patroni.service <<'EOF'
+[Unit]
+Description=Patroni - HA dla PostgreSQL
+After=network-online.target etcd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStart=/usr/bin/patroni /etc/patroni/config.yml
+ExecReload=/bin/kill -s HUP $MAINPID
+KillMode=process
+TimeoutSec=30
+# Celowo bez automatycznego restartu: awaria Patroni ma być widoczna w eksperymentach.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
+EOF
+%{ if enable_backup ~}
+
+# --- WAL-G (etap 3): przed startem Patroni, bo archive_command działa od pierwszego startu lidera ---
+# Wersja przypięta, plik sprawdzany sumą SHA-256: przy niezgodności skrypt się przerywa (set -e),
+# zamiast uruchomić niezweryfikowany program.
+install -d -m 0755 /opt/wal-g
+curl -fsSL --retry 5 --retry-all-errors -o /opt/wal-g/wal-g.download "${walg_url}"
+echo "${walg_sha256}  /opt/wal-g/wal-g.download" | sha256sum -c -
+install -m 0755 /opt/wal-g/wal-g.download /opt/wal-g/wal-g
+rm -f /opt/wal-g/wal-g.download
+install -d -o postgres -g postgres -m 0750 /etc/wal-g
+install -o postgres -g postgres -m 0600 /root/ha/walg.json /etc/wal-g/walg.json
+
+cat > /usr/local/bin/wal-g <<'EOF'
+#!/bin/bash
+# Nakładka na WAL-G ${walg_version} (/opt/wal-g/wal-g): dodaje plik konfiguracji i prefiks w buckecie.
+# Prefiks zawiera identyfikator systemu bazy (Database system identifier), inny po każdym initdb.
+# Dlatego klaster postawiony od nowa (destroy/apply albo odtworzenie węzłów po zmianie szablonu) nie
+# nadpisze archiwum poprzedniego, choć nazwy segmentów WAL zaczyna od nowa (000000010000000000000001).
+# Repliki są klonami lidera (ten sam identyfikator), więc po przełączeniu nowy lider pisze do tego
+# samego katalogu, na nowej osi czasu (timeline). `wal-g prefix` wypisuje bieżący prefiks.
+set -euo pipefail
+# Jako root: ponownie jako postgres (dostęp do PGDATA i logowanie do bazy przez gniazdo, metoda peer).
+if [ "$(id -u)" = 0 ]; then exec runuser -u postgres -- "$0" "$@"; fi
+sysid=$(LC_ALL=C /usr/lib/postgresql/16/bin/pg_controldata /var/lib/postgresql/16/patroni \
+        | awk -F': *' '/^Database system identifier/ {print $2}')
+test -n "$sysid"
+export WALG_S3_PREFIX="s3://${s3_bucket}/inz-pg/$sysid"
+if [ "$*" = prefix ]; then echo "$WALG_S3_PREFIX"; exit 0; fi
+exec /opt/wal-g/wal-g --config /etc/wal-g/walg.json "$@"
+EOF
+chmod 0755 /usr/local/bin/wal-g
+
+cat > /usr/local/bin/pg-backup <<'EOF'
+#!/bin/bash
+# Kopia bazowa WAL-G (backup-push) - tylko na liderze; na replice kończy się kodem 3 bez działania.
+# Świadomie bez harmonogramu (timera): kopia w trakcie serii pomiarowej zaburzałaby pomiary.
+# Uruchamiana ręcznie albo z runnera, przed eksperymentem DR.
+set -euo pipefail
+code=$(curl -s -o /dev/null -w '%%{http_code}' http://127.0.0.1:8008/primary || true)
+if [ "$code" != 200 ]; then
+  echo "pg-backup: ten węzeł nie jest liderem (GET /primary -> $code), pomijam" >&2
+  exit 3
+fi
+exec /usr/local/bin/wal-g backup-push /var/lib/postgresql/16/patroni
+EOF
+chmod 0755 /usr/local/bin/pg-backup
+%{ endif ~}
+
+# --- HAProxy: 127.0.0.1:5000 -> aktualny lider (health check: REST API Patroni, GET /primary) ---
+install -m 0644 /root/ha/haproxy.cfg /etc/haproxy/haproxy.cfg
+
+# --- wygoda w konsoli ---
+cat >> /root/.bashrc <<'EOF'
+alias pctl='patronictl -c /etc/patroni/config.yml'
+export ETCDCTL_API=3
+EOF
+echo "export ETCDCTL_ENDPOINTS=${etcd_hosts}" >> /root/.bashrc
+
+systemctl daemon-reload
+systemctl enable etcd patroni haproxy
+systemctl restart haproxy
+systemctl start --no-block etcd
+systemctl start --no-block patroni

@@ -1,0 +1,43 @@
+#cloud-config
+# Serwer PITR (etap 3, E12) - plik generowany przez Terraform, nie edytuj ręcznie na serwerze.
+# Odtwarzanie bazy do punktu w czasie z kopii WAL-G na OSOBNEJ maszynie (polecenie pitr-restore).
+# Log z wykonania: /var/log/cloud-init-output.log
+package_update: true
+packages:
+  - postgresql-16
+
+write_files:
+  # Pakiet postgresql-16 ma NIE tworzyć domyślnego klastra 16/main (write_files działa przed packages).
+  # Usuwanie po fakcie bywa wyścigiem (pg_dropcluster po `systemctl stop` kończył się "pid file is invalid").
+  - path: /etc/postgresql-common/createcluster.conf
+    content: |
+      create_main_cluster = false
+  # Jak na węzłach (node.yaml.tftpl): sieć prywatna przez DHCP także przy późnym dołączeniu karty,
+  # optional: true - bez czekania na nią przy starcie systemu.
+  - path: /etc/netplan/60-private-net.yaml
+    permissions: "0600"
+    content: |
+      network:
+        version: 2
+        ethernets:
+          private:
+            match:
+              name: "en*"
+            dhcp4: true
+            optional: true
+  - path: /root/pitr/walg.json
+    permissions: "0600"
+    encoding: gz+b64
+    content: ${walg_json}
+  - path: /root/pitr/setup-pitr.sh
+    permissions: "0700"
+    encoding: gz+b64
+    content: ${setup_pitr}
+  - path: /usr/local/bin/pitr-restore
+    permissions: "0755"
+    encoding: gz+b64
+    content: ${pitr_restore}
+
+runcmd:
+  - netplan apply
+  - /root/pitr/setup-pitr.sh

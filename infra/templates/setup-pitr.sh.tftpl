@@ -1,0 +1,23 @@
+#!/bin/bash
+# Serwer PITR: PostgreSQL 16 bez domyślnego klastra + WAL-G ${walg_version}. Uruchamiany raz przez cloud-init
+# (osobny skrypt z set -e: w runcmd błąd jednej komendy nie zatrzymałby kolejnych, np. instalacji
+# pliku, który nie przeszedł kontroli sumy). Log: /var/log/cloud-init-output.log
+set -euxo pipefail
+
+# Domyślny klaster 16/main nie powstaje (createcluster.conf w pitr.yaml.tftpl); bazę tworzy dopiero
+# pitr-restore. Gdyby jednak powstał: pg_dropcluster --stop sam go zatrzymuje (bez osobnego
+# `systemctl stop`, które kończyło się wyścigiem), a błąd przerywa instalację zamiast zostawić śmieci.
+if [ -n "$(pg_lsclusters -h)" ]; then
+  pg_dropcluster --stop 16 main
+fi
+# Logi pitr-restore poza /var/log/postgresql (tam bit sticky + fs.protected_regular - patrz pitr-restore).
+install -d -o postgres -g postgres -m 0755 /var/log/pitr
+
+# WAL-G jak na węzłach (setup-db.sh.tftpl): wersja przypięta, plik sprawdzany sumą SHA-256.
+install -d -m 0755 /opt/wal-g
+curl -fsSL --retry 5 --retry-all-errors -o /opt/wal-g/wal-g.download "${walg_url}"
+echo "${walg_sha256}  /opt/wal-g/wal-g.download" | sha256sum -c -
+install -m 0755 /opt/wal-g/wal-g.download /opt/wal-g/wal-g
+rm -f /opt/wal-g/wal-g.download
+install -d -o postgres -g postgres -m 0750 /etc/wal-g
+install -o postgres -g postgres -m 0600 /root/pitr/walg.json /etc/wal-g/walg.json

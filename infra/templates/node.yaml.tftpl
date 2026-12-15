@@ -1,0 +1,98 @@
+#cloud-config
+# Węzeł ${node_name} (region ${site}) - plik generowany przez Terraform, nie edytuj ręcznie na serwerze.
+# Log z wykonania: /var/log/cloud-init-output.log
+package_update: true
+packages:
+  - python3-venv
+  - prometheus-node-exporter
+%{ if enable_db }
+  - postgresql-16
+  - patroni
+  - etcd-server
+  - etcd-client
+  - haproxy
+%{ endif }
+
+write_files:
+  # Sieć prywatna Hetznera bywa dołączana już po starcie cloud-init i wtedy interfejs
+  # (enp7s0/ens10) zostaje bez adresu (DOWN) => LB nie widzi węzła. networkd z tą regułą
+  # skonfiguruje go przez DHCP także wtedy, gdy pojawi się później (hotplug).
+  # optional: true - bez tego netplan dopisuje dopasowane interfejsy do listy, na którą czeka
+  # systemd-networkd-wait-online. Wzorzec en* łapie też kartę publiczną pod jej nazwą sprzed
+  # zmiany na eth0 (enp1s0), która po starcie już nie istnieje => każdy restart czekał 120 s
+  # na timeout i blokował cloud-init oraz cały start systemu.
+  - path: /etc/netplan/60-private-net.yaml
+    permissions: "0600"
+    content: |
+      network:
+        version: 2
+        ethernets:
+          private:
+            match:
+              name: "en*"
+            dhcp4: true
+            optional: true
+  - path: /opt/app/main.py
+    encoding: gz+b64
+    content: ${app_main}
+  - path: /opt/app/requirements.txt
+    encoding: gz+b64
+    content: ${app_req}
+  - path: /etc/app.env
+    permissions: "0600"
+    content: |
+      NODE_NAME=${node_name}
+      SITE=${site}
+      DB_DSN="${db_dsn}"
+  - path: /etc/systemd/system/app.service
+    content: |
+      [Unit]
+      Description=Aplikacja testowa HA (FastAPI/uvicorn)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      EnvironmentFile=/etc/app.env
+      WorkingDirectory=/opt/app
+      ExecStart=/opt/app/venv/bin/uvicorn main:app --host 0.0.0.0 --port 8000 --no-access-log
+      Restart=on-failure
+      RestartSec=1
+
+      [Install]
+      WantedBy=multi-user.target
+%{ if enable_db }
+  - path: /root/ha/setup-db.sh
+    permissions: "0700"
+    encoding: gz+b64
+    content: ${setup_db}
+  - path: /root/ha/etcd.env
+    encoding: gz+b64
+    content: ${etcd_env}
+  - path: /root/ha/patroni.yml
+    permissions: "0600"
+    encoding: gz+b64
+    content: ${patroni}
+  - path: /root/ha/post_bootstrap.sh
+    permissions: "0700"
+    encoding: gz+b64
+    content: ${post_bootstrap}
+  - path: /root/ha/haproxy.cfg
+    encoding: gz+b64
+    content: ${haproxy}
+%{ if enable_backup ~}
+  - path: /root/ha/walg.json
+    permissions: "0600"
+    encoding: gz+b64
+    content: ${walg_json}
+%{ endif ~}
+%{ endif }
+
+runcmd:
+  - netplan apply
+  - python3 -m venv /opt/app/venv
+  - /opt/app/venv/bin/pip install --quiet --disable-pip-version-check -r /opt/app/requirements.txt
+%{ if enable_db }
+  - /root/ha/setup-db.sh
+%{ endif }
+  - systemctl daemon-reload
+  - systemctl enable --now app

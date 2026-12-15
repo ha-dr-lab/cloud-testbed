@@ -1,0 +1,86 @@
+# Patroni - węzeł ${node_name}. Generowane przez Terraform.
+# Sekcja bootstrap.dcs działa tylko przy PIERWSZYM starcie klastra; później zmiany
+# robimy poleceniem: patronictl -c /etc/patroni/config.yml edit-config  (alias: pctl edit-config)
+scope: inz-pg
+namespace: /service/
+name: ${node_name}
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: ${node_ip}:8008
+
+etcd3:
+  hosts: ${etcd_hosts}
+
+bootstrap:
+  dcs:
+    ttl: ${ttl}                       # ważność blokady lidera w etcd [s]
+    loop_wait: ${loop_wait}           # co ile sekund Patroni wykonuje pętlę kontrolną
+    retry_timeout: ${retry_timeout}   # jak długo ponawiać operacje na etcd / PostgreSQL
+    maximum_lag_on_failover: 1048576  # replika opóźniona > 1 MB nie zostanie liderem
+    synchronous_mode: false           # eksperyment E10: true = replikacja synchroniczna
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        wal_level: replica
+        hot_standby: "on"
+        max_connections: 200
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_keep_size: 1GB
+        password_encryption: scram-sha-256
+%{ if enable_backup ~}
+        # Etap 3: ciągła archiwizacja WAL do Object Storage (WAL-G). archive_mode "on" = archiwizuje tylko
+        # lider (repliki w trybie odtwarzania nie). archive_timeout: najpóźniej po tylu sekundach niepełny
+        # segment idzie do archiwum - górna granica RPO przy odtwarzaniu z archiwum (PITR, region DR).
+        # Parametry w DCS, więc na żywo: pctl edit-config -s postgresql.parameters.archive_timeout=10
+        archive_mode: "on"
+        archive_timeout: ${archive_timeout}
+        archive_command: "/usr/local/bin/wal-g wal-push %p"
+%{ endif ~}
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+  # Jednorazowo po utworzeniu klastra: użytkownik i baza aplikacji + tabela pomiarowa.
+  post_bootstrap: /etc/patroni/post_bootstrap.sh
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: ${node_ip}:5432
+  data_dir: /var/lib/postgresql/16/patroni
+  bin_dir: /usr/lib/postgresql/16/bin
+  pgpass: /var/lib/postgresql/.pgpass_patroni
+  # Klonowanie repliki (pg_basebackup): checkpoint od razu zamiast domyślnego "spread", który celowo
+  # rozkłada zapis w czasie (ochrona I/O obciążonego primary). Przy małej bazie bez ruchu spread dawał
+  # ~94 s czekania na starcie klastra (937 stron x pauza 100 ms). Kompromis: skok I/O
+  # na liderze przy klonowaniu - przy dużej bazie lepiej tworzyć repliki z kopii (WAL-G, etap 3).
+  basebackup:
+    checkpoint: fast
+  authentication:
+    superuser:
+      username: postgres
+      password: "${superuser_password}"
+    replication:
+      username: replicator
+      password: "${replicator_pass}"
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+  pg_hba:
+    - local all all peer
+    - host all all 127.0.0.1/32 scram-sha-256
+    # Patroni łączy się replikacyjnie z WŁASNYM Postgresem przez 127.0.0.1 (oś czasu/LSN przy restarcie,
+    # decyzja o pg_rewind). Bez tej linii po db-kill: "Can not fetch local timeline and lsn".
+    - host replication replicator 127.0.0.1/32 scram-sha-256
+    - host replication replicator 10.0.0.0/16 scram-sha-256
+    - host all all 10.0.0.0/16 scram-sha-256
+
+# Watchdog (sprzętowy/softdog) dodatkowo chroni przed split-brain, gdy zawiesi się sam Patroni.
+# W laboratorium wyłączony (ograniczenie; możliwy kierunek rozwoju).
+watchdog:
+  mode: "off"
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false
